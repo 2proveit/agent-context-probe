@@ -39,6 +39,7 @@ interface SessionViewProps {
   isLoadingList: boolean;
   isLoadingDetail: boolean;
   onSelectSession: (sessionId: string) => void;
+  onLoadMore?: () => void;
   onOpenRequest: (request: RequestRecord) => void;
 }
 
@@ -1987,6 +1988,7 @@ export default function SessionView({
   isLoadingList,
   isLoadingDetail,
   onSelectSession,
+  onLoadMore,
   onOpenRequest,
 }: SessionViewProps) {
   return (
@@ -2028,6 +2030,16 @@ export default function SessionView({
               </div>
             )}
           </div>
+          {onLoadMore && sessions.length < total && (
+            <button
+              type="button"
+              disabled={isLoadingList}
+              onClick={onLoadMore}
+              className="border-t border-gray-200 px-4 py-3 text-sm font-medium text-blue-700 hover:bg-blue-50 disabled:text-gray-400"
+            >
+              Load more sessions
+            </button>
+          )}
         </aside>
 
         <div

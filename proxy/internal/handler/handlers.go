@@ -33,6 +33,7 @@ type modelsForwarder interface {
 const anthropicProtocolModels = "anthropic_models"
 
 type Options struct {
+	SessionManifest            *SessionManifest
 	ModelMappings              map[string]string
 	OpenAIConfigured           bool
 	AnthropicConfigured        bool

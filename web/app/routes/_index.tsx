@@ -1,4 +1,4 @@
-import { useState, useEffect, useTransition } from "react";
+import { useState, useEffect, useRef, useTransition } from "react";
 import { 
   RefreshCw, 
   Trash2, 
@@ -36,6 +36,8 @@ const DEFAULT_FILTERS: RequestFilters = {
   header: "",
 };
 
+const SESSIONS_PER_PAGE = 100;
+
 const TIME_RANGE_MILLISECONDS: Partial<Record<TimeRange, number>> = {
   "15m": 15 * 60 * 1000,
   "1h": 60 * 60 * 1000,
@@ -58,6 +60,8 @@ export default function Index() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
   const [isFetchingSessions, setIsFetchingSessions] = useState(false);
+  const sessionListRequest = useRef<AbortController | null>(null);
+  const sessionListSince = useRef("");
   const [isFetchingSessionDetail, setIsFetchingSessionDetail] = useState(false);
   const [selectedRequest, setSelectedRequest] = useState<RequestRecord | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -98,17 +102,22 @@ export default function Index() {
     }
   };
 
-  const loadSessions = async (filters = appliedFilters) => {
+  const loadSessions = async (filters = appliedFilters, loadMore = false) => {
+    sessionListRequest.current?.abort();
+    const controller = new AbortController();
+    sessionListRequest.current = controller;
     setIsFetchingSessions(true);
-    const since = getSinceTimestamp(filters.timeRange);
+    if (!loadMore) sessionListSince.current = getSinceTimestamp(filters.timeRange);
     try {
       const url = new URL('/api/sessions', window.location.origin);
       url.searchParams.set('page', '1');
-      url.searchParams.set('limit', '100');
+      // Fetch the expanded range together so new captures cannot shift a session between pages.
+      const limit = loadMore ? sessions.length + SESSIONS_PER_PAGE : SESSIONS_PER_PAGE;
+      url.searchParams.set('limit', String(limit));
       if (filters.model.trim()) url.searchParams.set('model', filters.model.trim());
       if (filters.header.trim()) url.searchParams.set('header', filters.header.trim());
-      if (since) url.searchParams.set('since', since);
-      const response = await fetch(url.toString());
+      if (sessionListSince.current) url.searchParams.set('since', sessionListSince.current);
+      const response = await fetch(url.toString(), { signal: controller.signal });
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
       const data = await response.json();
       const nextSessions: SessionSummary[] = data.sessions ?? [];
@@ -125,16 +134,19 @@ export default function Index() {
       const nextSelected = nextSessions.some(session => session.sessionId === selectedSessionId)
         ? selectedSessionId
         : nextSessions[0]?.sessionId ?? null;
+      if (loadMore && nextSelected === selectedSessionId) return;
       setSelectedSessionId(nextSelected);
       if (nextSelected) await loadSessionDetail(nextSelected);
       else setSessionDetail(null);
     } catch (error) {
+      if (controller.signal.aborted) return;
       console.error('Failed to load sessions:', error);
+      if (loadMore) return;
       setSessions([]);
       setTotalSessions(0);
       setSessionDetail(null);
     } finally {
-      setIsFetchingSessions(false);
+      if (!controller.signal.aborted) setIsFetchingSessions(false);
     }
   };
 
@@ -465,6 +477,7 @@ export default function Index() {
             isLoadingList={isFetchingSessions}
             isLoadingDetail={isFetchingSessionDetail}
             onSelectSession={loadSessionDetail}
+            onLoadMore={() => loadSessions(appliedFilters, true)}
             onOpenRequest={showSessionRequestDetails}
           />
         ) : (

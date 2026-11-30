@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,23 @@ import (
 	"github.com/seifghazi/claude-code-monitor/internal/model"
 	"github.com/seifghazi/claude-code-monitor/internal/service"
 )
+
+func TestSessionManifestRejectsConflictingAttribution(t *testing.T) {
+	for _, tc := range []struct{ name, mappings string }{
+		{"request", `{"requestSessions":{"a":{"sessionId":"one"}}},{"requestSessions":{"a":{"sessionId":"two"}}}`},
+		{"parent", `{"requestSessions":{"a":{"sessionId":"child","parentSessionId":"one"},"b":{"sessionId":"child","parentSessionId":"two"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "manifest.json")
+			if err := os.WriteFile(path, []byte(`{"runs":[`+tc.mappings+`]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadSessionManifest(path); err == nil || !strings.Contains(err.Error(), "conflicting") {
+				t.Fatalf("expected conflicting %s error, got %v", tc.name, err)
+			}
+		})
+	}
+}
 
 // These are proxy integration contracts using each client's documented custom
 // header facility, not live executions of the third-party agent runtimes.
@@ -81,7 +99,7 @@ func TestFrameworkWithoutTransportIdentityIsNotGuessed(t *testing.T) {
 		{RequestID: "one", UserAgent: "langchain", Headers: map[string][]string{"User-Agent": {"langchain"}}, Body: map[string]interface{}{"model": "shared-model", "metadata": map[string]interface{}{"user_id": "shared-user", "thread_id": "internal-only"}}},
 		{RequestID: "two", UserAgent: "langchain", Headers: map[string][]string{"User-Agent": {"langchain"}}, Body: map[string]interface{}{"model": "shared-model", "metadata": map[string]interface{}{"user_id": "shared-user", "thread_id": "internal-only"}}},
 	}
-	roots, _ := buildSessionGroups(requests)
+	roots, _ := buildSessionGroups(nil, requests)
 	if len(roots) != 2 {
 		t.Fatal("unidentified requests must remain separate")
 	}
@@ -250,7 +268,7 @@ func TestFrameworkIdentityAliasPrecedence(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			roots, _ := buildSessionGroups([]model.RequestLog{{RequestID: "req", Headers: tc.headers}})
+			roots, _ := buildSessionGroups(nil, []model.RequestLog{{RequestID: "req", Headers: tc.headers}})
 			if len(roots) != 1 || roots[0].SessionID != tc.want {
 				t.Fatalf("expected %q, got %+v", tc.want, roots)
 			}

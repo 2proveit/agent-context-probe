@@ -54,9 +54,9 @@ direct parent (a child may actually be a grandchild).
 
 Do not use a user ID, model name, client name, trace/span ID, or run-wide ID as a
 substitute for a conversation thread. Framework memory/checkpoint identifiers
-are not read from prompts or arbitrary body metadata. Requests with no recognized
-transport header remain separate as `request:<requestId>` instead of being
-silently merged. For concurrency, use per-client or per-request headers; do not
+are not read from prompts or arbitrary body metadata. By default, requests without
+a recognized transport header appear individually as `request:<requestId>`.
+For concurrency, use per-client or per-request headers; do not
 mutate a shared global header dictionary while other runs are executing.
 
 ### DeepSeek Harness
@@ -65,7 +65,7 @@ The [official DeepSeek adapter](https://github.com/deepseek-ai/deepseek-harness/
 sends its native session header to the configured gateway for calls associated
 with a session. No custom identity header is needed in that case. Direct calls
 without a session ID and requests from adapters that omit any recognized
-identity header remain separate. The Harness user ID is not a session key.
+identity header appear individually by default. The Harness user ID is not a session key.
 The Messages endpoint accepts the adapter's string-form `system` prompt as
 well as an array of text blocks.
 
@@ -75,9 +75,16 @@ the session as a `subagent` and its ID matches the selected native session ID.
 This also supports nested subagents. Ordinary forks do not count as subagents.
 If the log upload is disabled or the parent was not captured, ACP displays the
 session separately unless another capture supplies the missing information.
-ACP stores only the derived parent ID from the extension. Older Messages
-captures did not retain this metadata; a fresh capture with lineage is needed
-to link those sessions.
+ACP stores only the derived parent ID from the extension. For older Messages
+captures, a fresh capture with lineage or an evaluation manifest can supply
+the missing parent IDs.
+
+Open FinWork evaluation captures with `start --session-manifest FILE`.
+ACP reads `runs[].requestSessions` at startup. Each key is the model
+call's `X-Request-Id`, and its value contains a `sessionId` and an optional
+`parentSessionId`. Captured session and parent identifiers take precedence.
+Calls without either a captured session ID or a manifest match keep their
+individual entries. FinWork's `X-Turn-Id` can span several agents in one turn.
 
 ### Common Python setup
 

@@ -44,8 +44,8 @@ to its direct parent, including nested subagents. Child threads without a
 Identity headers are matched case-insensitively, using the first non-empty value
 in this order: `Thread-Id`, `X-Thread-Id`, `X-DeepSeek-Harness-Session-Id`,
 `X-Session-Affinity`, `X-OpenCode-Session`, `X-Claude-Code-Session-Id`, `Session-Id`,
-`X-Session-Id`, then `X-Conversation-Id`. Without any identity header, each
-request remains separate. Shared `Session-Id` alone does not establish a direct
+`X-Session-Id`, then `X-Conversation-Id`. By default, requests without an
+identity header appear individually. Shared `Session-Id` alone does not establish a direct
 parent relationship; threads whose parent is absent from the captured history
 are shown as roots. Existing stored headers are used when loading session views,
 so previously captured requests benefit without a database migration.
@@ -55,6 +55,14 @@ DeepSeek Harness (`dsh`) requests are grouped by the native
 matching `dsh_session_log` subagent metadata, its session appears under the
 direct parent. ACP retains only the parent ID from that extension, not the log.
 The Harness user ID identifies an installation, not a conversation.
+
+For historical FinWork captures, open the matching evaluation manifest alongside
+the database. ACP uses the recorded model request IDs to show DSH sessions and
+their child agents.
+
+```bash
+agent-context-probe start --data-dir /path/to/capture --session-manifest /path/to/manifest.json
+```
 
 History reconstructed from the first captured request preserves the original
 order of user prompts and tool calls. Consecutive user messages, such as Codex
@@ -124,7 +132,7 @@ directory to the user PATH and the Windows uninstaller removes that exact entry.
 ## CLI
 
 ```text
-agent-context-probe start [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT]
+agent-context-probe start [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT] [--session-manifest FILE]
 agent-context-probe doctor [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT]
 agent-context-probe version
 ```

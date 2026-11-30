@@ -16,7 +16,7 @@ func TestBuildSessionGroupsCodexAgentTree(t *testing.T) {
 			},
 		}
 	}
-	roots, groups := buildSessionGroups([]model.RequestLog{
+	roots, groups := buildSessionGroups(nil, []model.RequestLog{
 		request("1", "root", ""), request("2", "child", "root"),
 		request("3", "root", ""), request("4", "child", "root"),
 		request("5", "grandchild", "child"), request("6", "sibling", "root"),
@@ -59,7 +59,7 @@ func TestBuildSessionGroupsIdentityHeaders(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			roots, _ := buildSessionGroups([]model.RequestLog{{RequestID: "req", Headers: tt.headers}})
+			roots, _ := buildSessionGroups(nil, []model.RequestLog{{RequestID: "req", Headers: tt.headers}})
 			if len(roots) != 1 || roots[0].SessionID != tt.want {
 				t.Fatalf("expected identity %q, got %+v", tt.want, roots)
 			}
@@ -68,7 +68,7 @@ func TestBuildSessionGroupsIdentityHeaders(t *testing.T) {
 }
 
 func TestBuildSessionGroupsCodexParentArrivesLater(t *testing.T) {
-	roots, groups := buildSessionGroups([]model.RequestLog{
+	roots, groups := buildSessionGroups(nil, []model.RequestLog{
 		{RequestID: "1", Headers: map[string][]string{"Thread-Id": {"root"}}},
 		{RequestID: "2", Headers: map[string][]string{"Thread-Id": {"child"}, "Session-Id": {"root"}}},
 		{RequestID: "3", Headers: map[string][]string{"Thread-Id": {"child"}, "X-Codex-Parent-Thread-Id": {"root"}}},
@@ -79,7 +79,7 @@ func TestBuildSessionGroupsCodexParentArrivesLater(t *testing.T) {
 }
 
 func TestBuildSessionGroupsDoesNotInferCodexParentFromSharedSession(t *testing.T) {
-	roots, _ := buildSessionGroups([]model.RequestLog{
+	roots, _ := buildSessionGroups(nil, []model.RequestLog{
 		{RequestID: "1", Headers: map[string][]string{"Thread-Id": {"root"}, "Session-Id": {"root"}}},
 		{RequestID: "2", Headers: map[string][]string{"Thread-Id": {"child"}, "Session-Id": {"root"}}},
 	})
