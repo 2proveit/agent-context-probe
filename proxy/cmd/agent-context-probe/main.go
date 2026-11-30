@@ -21,10 +21,11 @@ import (
 )
 
 type commandOptions struct {
-	configPath string
-	dataDir    string
-	host       string
-	port       string
+	configPath      string
+	dataDir         string
+	host            string
+	port            string
+	sessionManifest string
 }
 
 func main() {
@@ -87,6 +88,9 @@ func parseOptions(command string, args []string, stderr io.Writer) (commandOptio
 	flags.StringVar(&options.dataDir, "data-dir", "", "directory for requests.db")
 	flags.StringVar(&options.host, "host", "", "listen host override")
 	flags.StringVar(&options.port, "port", "", "listen port override")
+	if command == "start" {
+		flags.StringVar(&options.sessionManifest, "session-manifest", "", "FinWork evaluation manifest for historical session grouping")
+	}
 	if err := flags.Parse(args); err != nil {
 		return commandOptions{}, err
 	}
@@ -117,7 +121,7 @@ func start(options commandOptions, stdout, stderr io.Writer) int {
 		return 1
 	}
 	logger := log.New(stdout, "agent-context-probe: ", log.LstdFlags)
-	application, err := app.New(resolution.Config, logger, app.Options{})
+	application, err := app.New(resolution.Config, logger, app.Options{SessionManifest: options.sessionManifest})
 	if err != nil {
 		fmt.Fprintf(stderr, "startup error: %v\n", err)
 		return 1
@@ -195,7 +199,7 @@ func printUsage(output io.Writer) {
 	fmt.Fprintln(output, "Agent Context Probe")
 	fmt.Fprintln(output, "")
 	fmt.Fprintln(output, "Usage:")
-	fmt.Fprintln(output, "  agent-context-probe start [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT]")
+	fmt.Fprintln(output, "  agent-context-probe start [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT] [--session-manifest FILE]")
 	fmt.Fprintln(output, "  agent-context-probe doctor [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT]")
 	fmt.Fprintln(output, "  agent-context-probe version")
 }

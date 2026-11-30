@@ -23,7 +23,8 @@ import (
 )
 
 type Options struct {
-	Assets fs.FS
+	Assets          fs.FS
+	SessionManifest string
 }
 
 type App struct {
@@ -50,6 +51,10 @@ func New(cfg *config.Config, logger *log.Logger, options Options) (*App, error) 
 	if err != nil {
 		return nil, err
 	}
+	manifest, err := handler.LoadSessionManifest(options.SessionManifest)
+	if err != nil {
+		return nil, fmt.Errorf("load session manifest %s: %w", options.SessionManifest, err)
+	}
 
 	storage, migration, err := service.OpenSQLiteStorageService(&cfg.Storage)
 	if err != nil {
@@ -73,6 +78,7 @@ func New(cfg *config.Config, logger *log.Logger, options Options) (*App, error) 
 		openAIProvider,
 		anthropicProvider,
 		handler.Options{
+			SessionManifest:            manifest,
 			ModelMappings:              cfg.ModelMappings,
 			OpenAIConfigured:           cfg.Providers.OpenAI.IsConfigured(),
 			AnthropicConfigured:        cfg.Providers.Anthropic.IsConfigured(),

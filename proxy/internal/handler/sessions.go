@@ -110,7 +110,7 @@ func (h *Handler) GetSessions(w http.ResponseWriter, r *http.Request) {
 		requests = append(requests, copy)
 	}
 
-	roots, groups := buildSessionGroups(requests)
+	roots, groups := buildSessionGroups(h.options.SessionManifest, requests)
 	if requestedID := strings.TrimSpace(r.URL.Query().Get("session")); requestedID != "" {
 		group := groups[requestedID]
 		if group == nil {
@@ -148,7 +148,7 @@ func (h *Handler) GetSessions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func buildSessionGroups(requests []model.RequestLog) ([]*sessionSummary, map[string]*sessionGroup) {
+func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) ([]*sessionSummary, map[string]*sessionGroup) {
 	sort.SliceStable(requests, func(i, j int) bool {
 		comparison := compareTimestamps(requests[i].Timestamp, requests[j].Timestamp)
 		if comparison == 0 {
@@ -163,6 +163,9 @@ func buildSessionGroups(requests []model.RequestLog) ([]*sessionSummary, map[str
 		// the thread as this API's per-agent session identity to avoid merging
 		// parent and child requests (including when affinity is shared).
 		sessionID := requestSessionID(request)
+		if sessionID == "" && manifest != nil {
+			sessionID = manifest.sessionByRequest[firstHeader(request.Headers, "X-Request-Id")]
+		}
 		if sessionID == "" {
 			sessionID = "request:" + request.RequestID
 		}
@@ -182,7 +185,6 @@ func buildSessionGroups(requests []model.RequestLog) ([]*sessionSummary, map[str
 		// alone cannot identify the direct parent of a nested agent.
 		if group.summary.ParentSessionID == "" {
 			group.summary.ParentSessionID = requestParentSessionID(request, sessionID)
-			group.summary.Kind = sessionKind(group.summary.ParentSessionID)
 		}
 
 		group.requests = append(group.requests, request)
@@ -205,6 +207,11 @@ func buildSessionGroups(requests []model.RequestLog) ([]*sessionSummary, map[str
 		}
 	}
 	for _, group := range groups {
+		// A captured parent can arrive on a later request and takes precedence.
+		if group.summary.ParentSessionID == "" && manifest != nil {
+			group.summary.ParentSessionID = manifest.parentBySession[group.summary.SessionID]
+		}
+		group.summary.Kind = sessionKind(group.summary.ParentSessionID)
 		group.summary.ToolCallCount += len(preCapturedToolCalls(group.requests))
 	}
 
@@ -534,8 +541,7 @@ func linkTaskInvocations(groups map[string]*sessionGroup, invocations []taskInvo
 	}
 }
 
-// Only transport-visible identity participates in grouping. Framework memory,
-// tracing IDs, user IDs, and model names do not establish an agent thread.
+// A native identity from the request takes precedence over an offline manifest.
 func requestSessionID(request model.RequestLog) string {
 	return firstHeader(request.Headers,
 		"Thread-Id", "X-Thread-Id",

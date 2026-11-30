@@ -101,7 +101,7 @@ func TestBuildSessionGroupsLinksTaskChildAndResult(t *testing.T) {
 		},
 	}
 
-	roots, groups := buildSessionGroups(requests)
+	roots, groups := buildSessionGroups(nil, requests)
 	if len(roots) != 2 {
 		t.Fatalf("expected two root sessions, got %d", len(roots))
 	}
@@ -224,7 +224,7 @@ func TestBuildSessionGroupsCountsPreCapturedToolCallsAcrossProtocols(t *testing.
 		},
 	}
 
-	_, groups := buildSessionGroups(requests)
+	_, groups := buildSessionGroups(nil, requests)
 	tests := []struct {
 		sessionID string
 		want      int
@@ -273,7 +273,7 @@ func TestBuildSessionGroupsCalculatesTreeElapsedTime(t *testing.T) {
 		},
 	}
 
-	_, groups := buildSessionGroups(requests)
+	_, groups := buildSessionGroups(nil, requests)
 	root := groups["session-root"]
 	child := groups["session-child"]
 	if root == nil || child == nil {
@@ -360,7 +360,7 @@ func TestBuildToolExecutionWindowsAcrossProtocols(t *testing.T) {
 		},
 	}
 
-	_, groups := buildSessionGroups(requests)
+	_, groups := buildSessionGroups(nil, requests)
 	tests := []struct {
 		sessionID string
 		requestID string
