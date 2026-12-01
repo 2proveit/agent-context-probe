@@ -44,6 +44,7 @@ type Options struct {
 }
 
 type Handler struct {
+	sessionCache      sessionCache
 	storageService    service.StorageService
 	modelRouter       *service.ModelRouter
 	openAIProvider    openAIForwarder

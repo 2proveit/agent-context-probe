@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- OpenAI and Anthropic response blocks are runtime JSON. */
 
-import { Fragment, useState } from "react";
+import { Fragment, memo, useState } from "react";
 import {
   AlertCircle,
   Bot,
@@ -922,20 +922,20 @@ function SessionContextUsage({ metrics }: { metrics: SessionContextMetrics }) {
   );
 }
 
-function SessionListItem({
+const SessionListItem = memo(function SessionListItem({
   session,
   selected,
   onSelect,
 }: {
   session: SessionSummary;
   selected: boolean;
-  onSelect: () => void;
+  onSelect: (id: string) => void;
 }) {
   const style = statusStyle(session.status);
   return (
     <button
       type="button"
-      onClick={onSelect}
+      onClick={() => onSelect(session.sessionId)}
       data-session-id={session.sessionId}
       className={`w-full border-b border-gray-200 px-4 py-4 text-left transition ${
         selected
@@ -976,7 +976,7 @@ function SessionListItem({
       </div>
     </button>
   );
-}
+});
 
 function TimelineItem({
   icon,
@@ -1309,7 +1309,7 @@ function ToolTimelineItem({
   );
 }
 
-function SessionTimeline({
+const SessionTimeline = memo(function SessionTimeline({
   detail,
   onOpenRequest,
   child = false,
@@ -1337,7 +1337,9 @@ function SessionTimeline({
   const contextMetrics = sessionContextMetrics(summary, detail.requests);
   const results = toolResults(detail.requests);
   const firstRequest = detail.requests[0];
-  const instructionSnapshots = detail.requests.map((request) => getSystemInstructions(request.body));
+  const instructionSnapshots = detail.requests.map((request) =>
+    getSystemInstructions(request.body)
+  );
   const history = preCapturedHistory(
     detail.requests,
     promptTimeline.initialHistory
@@ -1497,7 +1499,10 @@ function SessionTimeline({
       <div className={child ? "px-5 py-5" : ""}>
         {instructionSnapshots[0]?.length ? (
           <div className="mb-4">
-            <SystemInstructions instructions={instructionSnapshots[0]} context="First captured model call" />
+            <SystemInstructions
+              instructions={instructionSnapshots[0]}
+              context="First captured model call"
+            />
           </div>
         ) : null}
         {prompt ? (
@@ -1635,12 +1640,16 @@ function SessionTimeline({
                           complete: false,
                         }
                       : undefined);
-                  const instructionsChanged = index > 0 &&
-                    JSON.stringify(instructionSnapshots[index]) !== JSON.stringify(instructionSnapshots[index - 1]);
+                  const instructionsChanged =
+                    index > 0 &&
+                    JSON.stringify(instructionSnapshots[index]) !==
+                      JSON.stringify(instructionSnapshots[index - 1]);
                   const requestStartMs = Date.parse(request.timestamp);
                   const requestRange = waterfallRange ??
                     turnTiming ?? {
-                      startMs: Number.isFinite(requestStartMs) ? requestStartMs : 0,
+                      startMs: Number.isFinite(requestStartMs)
+                        ? requestStartMs
+                        : 0,
                       durationMs: Math.max(
                         request.response?.responseTime ?? summary.elapsedTimeMs,
                         1
@@ -1658,7 +1667,8 @@ function SessionTimeline({
                     : "";
                   const stepLabel = `Step ${index + 1}${outputLabel ? ` · ${outputLabel}` : ""} · Model: ${request.routedModel || request.body?.model || "Unknown"}`;
                   const promptEvents =
-                    promptTimeline.followUpsByRequest.get(request.requestId) ?? [];
+                    promptTimeline.followUpsByRequest.get(request.requestId) ??
+                    [];
                   const delegatedSpans = tools
                     .map((tool) =>
                       tool.id ? childByTaskCall.get(tool.id) : undefined
@@ -1740,17 +1750,23 @@ function SessionTimeline({
                               <span className="flex flex-wrap items-center justify-end gap-3">
                                 {usage ? (
                                   <span>
-                                    {formatCompactNumber(usage.output)} output tokens
+                                    {formatCompactNumber(usage.output)} output
+                                    tokens
                                   </span>
                                 ) : null}
-                                {request.response?.responseTime !== undefined ? (
+                                {request.response?.responseTime !==
+                                undefined ? (
                                   <span>
-                                    {formatDuration(request.response.responseTime)}{" "}
+                                    {formatDuration(
+                                      request.response.responseTime
+                                    )}{" "}
                                     model latency
                                   </span>
                                 ) : null}
                                 <span>
-                                  {new Date(request.timestamp).toLocaleTimeString()}
+                                  {new Date(
+                                    request.timestamp
+                                  ).toLocaleTimeString()}
                                 </span>
                               </span>
                             </div>
@@ -1763,7 +1779,9 @@ function SessionTimeline({
                                 durationMs={request.response.responseTime}
                                 kind="model"
                                 approximate={
-                                  !timestampHasSubsecondPrecision(request.timestamp)
+                                  !timestampHasSubsecondPrecision(
+                                    request.timestamp
+                                  )
                                 }
                                 label={stepLabel}
                               />
@@ -1854,11 +1872,14 @@ function SessionTimeline({
                                     delegated.summary.title}
                                 </span>
                                 <span>
-                                  {formatDuration(delegated.summary.elapsedTimeMs)}{" "}
+                                  {formatDuration(
+                                    delegated.summary.elapsedTimeMs
+                                  )}{" "}
                                   measured E2E
                                 </span>
                                 {longestMeasured?.kind === "subagent" &&
-                                longestMeasured.id === delegated.summary.sessionId ? (
+                                longestMeasured.id ===
+                                  delegated.summary.sessionId ? (
                                   <span className="rounded-full bg-violet-100 px-2 py-0.5 font-medium text-violet-700">
                                     Longest measured span
                                   </span>
@@ -1868,7 +1889,9 @@ function SessionTimeline({
                             right={
                               <WaterfallBar
                                 range={requestRange}
-                                startTimestamp={delegated.summary.firstTimestamp}
+                                startTimestamp={
+                                  delegated.summary.firstTimestamp
+                                }
                                 durationMs={delegated.summary.elapsedTimeMs}
                                 kind="subagent"
                                 approximate={
@@ -1894,10 +1917,14 @@ function SessionTimeline({
                                   )
                                 }
                                 call={tool}
-                                result={tool.id ? results.get(tool.id) : undefined}
+                                result={
+                                  tool.id ? results.get(tool.id) : undefined
+                                }
                                 request={request}
                                 delegatedSession={
-                                  tool.id ? childByTaskCall.get(tool.id) : undefined
+                                  tool.id
+                                    ? childByTaskCall.get(tool.id)
+                                    : undefined
                                 }
                                 onOpenRequest={onOpenRequest}
                                 waterfallRange={requestRange}
@@ -1909,7 +1936,9 @@ function SessionTimeline({
                           <TraceGridRow
                             left={
                               <TimelineItem
-                                icon={<XCircle className="h-4 w-4 text-red-500" />}
+                                icon={
+                                  <XCircle className="h-4 w-4 text-red-500" />
+                                }
                                 title="Response interrupted"
                                 description={request.response.streamError}
                                 request={request}
@@ -1978,7 +2007,7 @@ function SessionTimeline({
       </div>
     </section>
   );
-}
+});
 
 export default function SessionView({
   sessions,
@@ -2021,7 +2050,7 @@ export default function SessionView({
                   key={session.sessionId}
                   session={session}
                   selected={selectedSessionId === session.sessionId}
-                  onSelect={() => onSelectSession(session.sessionId)}
+                  onSelect={onSelectSession}
                 />
               ))
             ) : (

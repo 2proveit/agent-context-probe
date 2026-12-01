@@ -94,61 +94,35 @@ func (h *Handler) GetSessions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	allRequests, err := h.storageService.GetAllRequests(modelFilter, headerFilter, sinceFilter)
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 {
+		limit = 25
+	}
+	result, err := h.readSessions(r.Context(), sessionQuery{
+		filters: sessionFilters{modelFilter, headerFilter, sinceFilter},
+		id:      strings.TrimSpace(r.URL.Query().Get("session")),
+		page:    page, limit: limit, revision: r.URL.Query().Get("revision"),
+	})
 	if err != nil {
 		http.Error(w, "Failed to get sessions", http.StatusInternalServerError)
 		return
 	}
-
-	requests := make([]model.RequestLog, 0, len(allRequests))
-	for _, request := range allRequests {
-		if request == nil {
-			continue
-		}
-		copy := *request
-		h.enrichOpenAIRequestForDisplay(&copy)
-		requests = append(requests, copy)
-	}
-
-	roots, groups := buildSessionGroups(h.options.SessionManifest, requests)
-	if requestedID := strings.TrimSpace(r.URL.Query().Get("session")); requestedID != "" {
-		group := groups[requestedID]
-		if group == nil {
-			http.Error(w, "Session not found", http.StatusNotFound)
-			return
-		}
-		detail := buildSessionDetail(group, groups)
-		writeJSONResponse(w, map[string]interface{}{"session": detail})
+	if result == nil {
+		http.Error(w, "Session not found", http.StatusNotFound)
 		return
 	}
-
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	if page < 1 {
-		page = 1
-	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 25
-	}
-	total := len(roots)
-	start := (page - 1) * limit
-	end := start + limit
-	if start >= total {
-		roots = []*sessionSummary{}
-	} else {
-		if end > total {
-			end = total
-		}
-		roots = roots[start:end]
-	}
-
-	writeJSONResponse(w, map[string]interface{}{
-		"sessions": roots,
-		"total":    total,
-	})
+	writeJSONResponse(w, result)
 }
 
 func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) ([]*sessionSummary, map[string]*sessionGroup) {
+	return buildSessionGroupsForCatalog(manifest, requests, nil)
+}
+
+func buildSessionGroupsForCatalog(manifest *SessionManifest, requests []model.RequestLog, parents map[string]string) ([]*sessionSummary, map[string]*sessionGroup) {
 	sort.SliceStable(requests, func(i, j int) bool {
 		comparison := compareTimestamps(requests[i].Timestamp, requests[j].Timestamp)
 		if comparison == 0 {
@@ -162,13 +136,7 @@ func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) 
 		// Codex agents share Session-Id but have distinct Thread-Id values. Use
 		// the thread as this API's per-agent session identity to avoid merging
 		// parent and child requests (including when affinity is shared).
-		sessionID := requestSessionID(request)
-		if sessionID == "" && manifest != nil {
-			sessionID = manifest.sessionByRequest[firstHeader(request.Headers, "X-Request-Id")]
-		}
-		if sessionID == "" {
-			sessionID = "request:" + request.RequestID
-		}
+		sessionID := resolvedSessionID(request, manifest)
 		group := groups[sessionID]
 		if group == nil {
 			purpose := firstHeader(request.Headers, "X-Lumi-Session-Purpose")
@@ -208,7 +176,9 @@ func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) 
 	}
 	for _, group := range groups {
 		// A captured parent can arrive on a later request and takes precedence.
-		if group.summary.ParentSessionID == "" && manifest != nil {
+		if parents != nil {
+			group.summary.ParentSessionID = parents[group.summary.SessionID]
+		} else if group.summary.ParentSessionID == "" && manifest != nil {
 			group.summary.ParentSessionID = manifest.parentBySession[group.summary.SessionID]
 		}
 		group.summary.Kind = sessionKind(group.summary.ParentSessionID)
@@ -236,13 +206,20 @@ func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) 
 	updateSessionElapsedTimes(groups)
 	for _, group := range groups {
 		sort.SliceStable(group.summary.Children, func(i, j int) bool {
-			return compareTimestamps(group.summary.Children[i].FirstTimestamp, group.summary.Children[j].FirstTimestamp) < 0
+			a, b := group.summary.Children[i], group.summary.Children[j]
+			c := compareTimestamps(a.FirstTimestamp, b.FirstTimestamp)
+			return c < 0 || (c == 0 && a.SessionID < b.SessionID)
 		})
 	}
 	sort.SliceStable(roots, func(i, j int) bool {
-		return compareTimestamps(roots[i].LastTimestamp, roots[j].LastTimestamp) > 0
+		return rootBefore(roots[i], roots[j])
 	})
 	return roots, groups
+}
+
+func rootBefore(a, b *sessionSummary) bool {
+	c := compareTimestamps(a.LastTimestamp, b.LastTimestamp)
+	return c > 0 || (c == 0 && a.SessionID < b.SessionID)
 }
 
 func discardSessionParentCycles(groups map[string]*sessionGroup) {
@@ -334,18 +311,16 @@ func updateSessionElapsedTimes(groups map[string]*sessionGroup) {
 }
 
 func buildSessionDetail(group *sessionGroup, groups map[string]*sessionGroup) *sessionDetail {
-	summary := *group.summary
-	children := summary.Children
+	return detailWithRequests(group.summary, func(id string) []model.RequestLog { return groups[id].requests })
+}
+
+func detailWithRequests(node *sessionSummary, requestsFor func(string) []model.RequestLog) *sessionDetail {
+	summary := *node
 	summary.Children = nil
-	detail := &sessionDetail{
-		Summary:     summary,
-		Requests:    group.requests,
-		ToolWindows: buildToolExecutionWindows(group.requests),
-	}
-	for _, child := range children {
-		if childGroup := groups[child.SessionID]; childGroup != nil {
-			detail.Children = append(detail.Children, buildSessionDetail(childGroup, groups))
-		}
+	requests := requestsFor(node.SessionID)
+	detail := &sessionDetail{Summary: summary, Requests: requests, ToolWindows: buildToolExecutionWindows(requests)}
+	for _, child := range node.Children {
+		detail.Children = append(detail.Children, detailWithRequests(child, requestsFor))
 	}
 	return detail
 }
@@ -542,6 +517,17 @@ func linkTaskInvocations(groups map[string]*sessionGroup, invocations []taskInvo
 }
 
 // A native identity from the request takes precedence over an offline manifest.
+func resolvedSessionID(request model.RequestLog, manifest *SessionManifest) string {
+	sessionID := requestSessionID(request)
+	if sessionID == "" && manifest != nil {
+		sessionID = manifest.sessionByRequest[firstHeader(request.Headers, "X-Request-Id")]
+	}
+	if sessionID == "" {
+		sessionID = "request:" + request.RequestID
+	}
+	return sessionID
+}
+
 func requestSessionID(request model.RequestLog) string {
 	return firstHeader(request.Headers,
 		"Thread-Id", "X-Thread-Id",
@@ -552,16 +538,20 @@ func requestSessionID(request model.RequestLog) string {
 }
 
 func requestParentSessionID(request model.RequestLog, sessionID string) string {
-	if parentID := firstHeader(request.Headers,
+	captured := objectValue(objectValue(request.Body)["_capture"])
+	return parentFromMetadata(request.Headers, request.Endpoint, sessionID, stringValue(captured[deepSeekHarnessParentCaptureKey]))
+}
+
+func parentFromMetadata(headers map[string][]string, endpoint, sessionID, capturedParent string) string {
+	if parentID := firstHeader(headers,
 		"X-Codex-Parent-Thread-Id", "X-Parent-Thread-Id", "X-Parent-Session-Id",
 	); parentID != "" {
 		return parentID
 	}
-	if request.Endpoint != "/v1/messages" || firstHeader(request.Headers, deepSeekHarnessSessionHeader) != sessionID {
+	if endpoint != "/v1/messages" || firstHeader(headers, deepSeekHarnessSessionHeader) != sessionID {
 		return ""
 	}
-	captured := objectValue(objectValue(request.Body)["_capture"])
-	return stringValue(captured[deepSeekHarnessParentCaptureKey])
+	return capturedParent
 }
 
 func captureMessagesBody(request model.AnthropicRequest, body []byte, headers http.Header) interface{} {
@@ -595,14 +585,22 @@ func captureMessagesBody(request model.AnthropicRequest, body []byte, headers ht
 
 func firstHeader(headers map[string][]string, names ...string) string {
 	for _, name := range names {
+		// Hand-written historical captures may contain duplicate spellings.
+		// Both the catalog and the full-row reader must pick the same value.
+		var bestKey, bestValue string
 		for key, values := range headers {
-			if strings.EqualFold(key, name) {
-				for _, value := range values {
-					if value = strings.TrimSpace(value); value != "" {
-						return value
-					}
+			if !strings.EqualFold(key, name) || (bestValue != "" && key >= bestKey) {
+				continue
+			}
+			for _, value := range values {
+				if value = strings.TrimSpace(value); value != "" {
+					bestKey, bestValue = key, value
+					break
 				}
 			}
+		}
+		if bestValue != "" {
+			return bestValue
 		}
 	}
 	return ""
