@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useTransition } from "react";
+import { useCallback, useState, useEffect, useRef, useTransition } from "react";
 import { 
   RefreshCw, 
   Trash2, 
@@ -61,6 +61,9 @@ export default function Index() {
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
   const [isFetchingSessions, setIsFetchingSessions] = useState(false);
   const sessionListRequest = useRef<AbortController | null>(null);
+  const sessionRevision = useRef("");
+  const selectedSession = useRef<string | null>(null);
+  const detailRequest = useRef<AbortController | null>(null);
   const sessionListSince = useRef("");
   const [isFetchingSessionDetail, setIsFetchingSessionDetail] = useState(false);
   const [selectedRequest, setSelectedRequest] = useState<RequestRecord | null>(null);
@@ -76,13 +79,17 @@ export default function Index() {
   const [copiedRequestId, setCopiedRequestId] = useState<string | null>(null);
   const itemsPerPage = 50;
 
-  const loadSessionDetail = async (sessionId: string) => {
+  const loadSessionDetail = useCallback(async (sessionId: string) => {
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
+    selectedSession.current = sessionId;
     setSelectedSessionId(sessionId);
     setIsFetchingSessionDetail(true);
     try {
       const url = new URL('/api/sessions', window.location.origin);
       url.searchParams.set('session', sessionId);
-      const response = await fetch(url.toString());
+      const response = await fetch(url.toString(), { signal: controller.signal });
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
       const data = await response.json();
       const normalize = (detail: SessionDetail): SessionDetail => ({
@@ -93,14 +100,16 @@ export default function Index() {
         })),
         children: detail.children?.map(normalize),
       });
+      if (controller.signal.aborted) return;
       setSessionDetail(data.session ? normalize(data.session) : null);
     } catch (error) {
+      if (controller.signal.aborted) return;
       console.error('Failed to load session details:', error);
       setSessionDetail(null);
     } finally {
-      setIsFetchingSessionDetail(false);
+      if (!controller.signal.aborted) setIsFetchingSessionDetail(false);
     }
-  };
+  }, []);
 
   const loadSessions = async (filters = appliedFilters, loadMore = false) => {
     sessionListRequest.current?.abort();
@@ -110,38 +119,50 @@ export default function Index() {
     if (!loadMore) sessionListSince.current = getSinceTimestamp(filters.timeRange);
     try {
       const url = new URL('/api/sessions', window.location.origin);
-      url.searchParams.set('page', '1');
-      // Fetch the expanded range together so new captures cannot shift a session between pages.
-      const limit = loadMore ? sessions.length + SESSIONS_PER_PAGE : SESSIONS_PER_PAGE;
-      url.searchParams.set('limit', String(limit));
+      const page = loadMore ? Math.floor(sessions.length / SESSIONS_PER_PAGE) + 1 : 1;
+      url.searchParams.set('page', String(page));
+      url.searchParams.set('limit', String(SESSIONS_PER_PAGE));
+      if (loadMore) url.searchParams.set('revision', sessionRevision.current);
       if (filters.model.trim()) url.searchParams.set('model', filters.model.trim());
       if (filters.header.trim()) url.searchParams.set('header', filters.header.trim());
       if (sessionListSince.current) url.searchParams.set('since', sessionListSince.current);
       const response = await fetch(url.toString(), { signal: controller.signal });
       if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
       const data = await response.json();
-      const nextSessions: SessionSummary[] = data.sessions ?? [];
+      if (controller.signal.aborted) return;
+      sessionRevision.current = data.revision;
+      const batch: SessionSummary[] = data.sessions ?? [];
+      const nextSessions = loadMore && !data.reset ? [...sessions, ...batch] : batch;
       setSessions(nextSessions);
       setTotalSessions(typeof data.total === 'number' ? data.total : nextSessions.length);
       setModelOptions(previous => Array.from(new Set([
         ...previous,
-        ...nextSessions.flatMap(session => [
+        ...batch.flatMap(session => [
           session.model,
           ...(session.children ?? []).map(child => child.model),
         ]).filter((model): model is string => Boolean(model)),
       ])).sort((left, right) => left.localeCompare(right)));
 
-      const nextSelected = nextSessions.some(session => session.sessionId === selectedSessionId)
-        ? selectedSessionId
+      const nextSelected = nextSessions.some(session => session.sessionId === selectedSession.current)
+        ? selectedSession.current
         : nextSessions[0]?.sessionId ?? null;
-      if (loadMore && nextSelected === selectedSessionId) return;
+      if (loadMore && nextSelected === selectedSession.current) return;
       setSelectedSessionId(nextSelected);
       if (nextSelected) await loadSessionDetail(nextSelected);
-      else setSessionDetail(null);
+      else {
+        detailRequest.current?.abort();
+        selectedSession.current = null;
+        setIsFetchingSessionDetail(false);
+        setSessionDetail(null);
+      }
     } catch (error) {
       if (controller.signal.aborted) return;
       console.error('Failed to load sessions:', error);
       if (loadMore) return;
+      detailRequest.current?.abort();
+      selectedSession.current = null;
+      setSelectedSessionId(null);
+      setIsFetchingSessionDetail(false);
       setSessions([]);
       setTotalSessions(0);
       setSessionDetail(null);
@@ -219,6 +240,11 @@ export default function Index() {
       });
       
       if (response.ok) {
+        sessionListRequest.current?.abort();
+        detailRequest.current?.abort();
+        selectedSession.current = null;
+        setIsFetchingSessions(false);
+        setIsFetchingSessionDetail(false);
         setRequests([]);
         setTotalRequests(0);
         setSessions([]);
@@ -265,10 +291,10 @@ export default function Index() {
     }
   };
 
-  const showSessionRequestDetails = (request: RequestRecord) => {
+  const showSessionRequestDetails = useCallback((request: RequestRecord) => {
     setSelectedRequest({ ...request, id: request.id || request.requestId });
     setIsModalOpen(true);
-  };
+  }, []);
 
   const copyRequestId = async (requestId: string) => {
     try {
@@ -289,6 +315,10 @@ export default function Index() {
 
   useEffect(() => {
     loadSessions(DEFAULT_FILTERS);
+    return () => {
+      sessionListRequest.current?.abort();
+      detailRequest.current?.abort();
+    };
   }, []);
 
   // Handle escape key to close modals

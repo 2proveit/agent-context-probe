@@ -1,11 +1,13 @@
 package service
 
 import (
+	"context"
 	"github.com/seifghazi/claude-code-monitor/internal/config"
 	"github.com/seifghazi/claude-code-monitor/internal/model"
 )
 
 type StorageService interface {
+	WithSessionRead(context.Context, func(*SessionRead) error) error
 	Close() error
 	SaveRequest(request *model.RequestLog) (string, error)
 	GetRequests(page, limit int) ([]model.RequestLog, int, error)

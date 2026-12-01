@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -29,7 +30,7 @@ func TestNewDatabaseMigratesWithoutBackup(t *testing.T) {
 	if report.PreviousVersion != 0 || report.CurrentVersion != CurrentSchemaVersion {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	if !reflect.DeepEqual(report.AppliedVersions, []int{1, 2}) {
+	if !reflect.DeepEqual(report.AppliedVersions, []int{1, 2, 3}) {
 		t.Fatalf("applied versions = %#v", report.AppliedVersions)
 	}
 	if report.BackupPath != "" {
@@ -82,6 +83,45 @@ func TestLegacyDatabaseIsSanitizedBackedUpAndMigratedOnce(t *testing.T) {
 	defer storage.Close()
 	if secondReport.BackupPath != "" || len(secondReport.AppliedVersions) != 0 {
 		t.Fatalf("second open repeated migration: %+v", secondReport)
+	}
+}
+
+func TestSessionCatalogBackfillsVersionTwo(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v2.db")
+	seedLegacyDatabase(t, dbPath)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runSchemaMigrations(db, 0, schemaMigrations[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE requests SET headers='{"X-DeepSeek-Harness-Session-Id":["child"]}', body='{"_capture":{"dshParentSessionId":"parent"}}'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, report, err := OpenSQLiteStorageService(&config.StorageConfig{DBPath: dbPath, BackupDir: filepath.Join(t.TempDir(), "backups")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if report.PreviousVersion != 2 || report.BackupPath == "" {
+		t.Fatalf("missing v2 upgrade backup: %+v", report)
+	}
+	err = store.WithSessionRead(context.Background(), func(view *SessionRead) error {
+		members, err := view.Members("all", "", "")
+		if err != nil {
+			return err
+		}
+		if len(members) != 1 || members[0].ID != "legacy" || members[0].CaptureParent != "parent" {
+			t.Fatalf("backfilled members: %+v", members)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

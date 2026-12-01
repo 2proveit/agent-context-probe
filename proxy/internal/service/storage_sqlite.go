@@ -25,7 +25,7 @@ type sqliteStorageService struct {
 	config *config.StorageConfig
 }
 
-const CurrentSchemaVersion = 2
+const CurrentSchemaVersion = 3
 
 const sqliteBusyTimeout = 3 * time.Second
 
@@ -80,6 +80,7 @@ type schemaMigration struct {
 var schemaMigrations = []schemaMigration{
 	{version: 1, apply: migrateSchemaV1},
 	{version: 2, apply: migrateSchemaV2},
+	{version: 3, apply: migrateSessionCatalog},
 }
 
 func NewSQLiteStorageService(cfg *config.StorageConfig) (StorageService, error) {
@@ -640,11 +641,9 @@ func (s *sqliteStorageService) GetConfig() *config.StorageConfig {
 	return s.config
 }
 
-func (s *sqliteStorageService) GetAllRequests(modelFilter, headerFilter, sinceFilter string) ([]*model.RequestLog, error) {
-	query := `
-		SELECT id, timestamp, method, endpoint, headers, body, model, user_agent, content_type, prompt_grade, response, original_model, routed_model
-		FROM requests
-	`
+const requestColumns = `id, timestamp, method, endpoint, headers, body, model, user_agent, content_type, prompt_grade, response, original_model, routed_model`
+
+func requestFilters(modelFilter, headerFilter, sinceFilter string) (string, []interface{}) {
 	args := []interface{}{}
 	conditions := []string{}
 
@@ -665,17 +664,23 @@ func (s *sqliteStorageService) GetAllRequests(modelFilter, headerFilter, sinceFi
 	}
 
 	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
+		return " WHERE " + strings.Join(conditions, " AND "), args
 	}
 
-	query += " ORDER BY timestamp DESC"
+	return "", args
+}
 
-	rows, err := s.db.Query(query, args...)
+func (s *sqliteStorageService) GetAllRequests(modelFilter, headerFilter, sinceFilter string) ([]*model.RequestLog, error) {
+	where, args := requestFilters(modelFilter, headerFilter, sinceFilter)
+	rows, err := s.db.Query("SELECT "+requestColumns+" FROM requests"+where+" ORDER BY timestamp DESC", args...)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query requests: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
+	return decodeRequests(rows)
+}
 
+func decodeRequests(rows *sql.Rows) ([]*model.RequestLog, error) {
+	defer rows.Close()
 	var requests []*model.RequestLog
 	for rows.Next() {
 		var req model.RequestLog
@@ -734,7 +739,7 @@ func (s *sqliteStorageService) GetAllRequests(modelFilter, headerFilter, sinceFi
 		requests = append(requests, &req)
 	}
 
-	return requests, nil
+	return requests, rows.Err()
 }
 
 func escapeLike(value string) string {
