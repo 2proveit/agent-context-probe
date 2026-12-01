@@ -2,6 +2,7 @@
 
 - [Setup and client integration](#setup-and-client-integration)
 - [Session identity](#session-identity)
+- [Historical FinWork captures](#historical-finwork-captures)
 - [API queries](#api-queries)
 - [Fault experiments](#fault-experiments)
 
@@ -14,7 +15,7 @@ Node.js 20+; the built executable is standalone. Supported CLI commands:
 ```text
 agent-context-probe version
 agent-context-probe doctor [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT]
-agent-context-probe start [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT]
+agent-context-probe start [--config FILE] [--data-dir DIR] [--host HOST] [--port PORT] [--session-manifest FILE]
 ```
 
 Run `doctor` while stopped: it checks configuration, embedded assets, storage
@@ -53,7 +54,8 @@ unauthenticated. Keep tokens out of logs, URLs and captured artifacts.
 Select the first nonempty identity in this order, matching header names without
 case sensitivity:
 
-`Thread-Id` → `X-Thread-Id` → `X-Session-Affinity` → `X-OpenCode-Session` →
+`Thread-Id` → `X-Thread-Id` → `X-DeepSeek-Harness-Session-Id` →
+`X-Session-Affinity` → `X-OpenCode-Session` →
 `X-Claude-Code-Session-Id` → `Session-Id` → `X-Session-Id` → `X-Conversation-Id`.
 
 Select the parent from `X-Codex-Parent-Thread-Id`, then `X-Parent-Thread-Id`, then
@@ -64,12 +66,22 @@ If an older installed release lacks aliases, use `X-Session-Affinity` and
 | Client | Integration point |
 | --- | --- |
 | Codex CLI / TS SDK | Inspect native `Thread-Id`, `Session-Id`, `X-Codex-Parent-Thread-Id`; do not override them with shared IDs |
+| DeepSeek Harness (DSH) | Use the native session header. `X-DeepSeek-Harness-User-Id` identifies the installation and can span sessions. |
 | OpenCode | Inspect supplied `X-OpenCode-Session` / affinity headers; use provider-specific base URL configuration |
 | Claude Code / Agent SDK | Inspect supplied session headers; use `ANTHROPIC_CUSTOM_HEADERS` (newline-separated) / SDK environment when explicit identity is needed |
 | LangChain / LangGraph | Set `ChatOpenAI(default_headers=...)`; separately set the graph's checkpoint thread ID if needed |
 | OpenAI Agents SDK | Set `ModelSettings(extra_headers=...)` or model-client headers; a memory `Session` alone is insufficient |
 | AutoGen | Set OpenAI model client `default_headers` |
 | CrewAI native OpenAI provider | Set LLM `default_headers`; verify selected provider emits a supported protocol |
+
+On `/v1/messages`, if a request has no explicit parent header and its selected
+identity matches the DSH session header, ACP can use `dsh_session_log.session.parentSession`.
+The log must have `version: 1`, a matching `session.id`, `session.origin: "subagent"`
+and a nonempty parent distinct from the child. This links nested subagents to
+their immediate parents. ACP retains only `body._capture.dshParentSessionId`
+from the log. Messages accepts a top-level `system` string or an array of text
+blocks. A captured string becomes one text block, and the Dashboard also
+handles stored strings.
 
 For generic clients, use `{"X-Thread-Id": "unique-conversation-thread-id"}`.
 For a separately displayed child, use a new ID and
@@ -88,6 +100,40 @@ If this source checkout is available, read `docs/agent-framework-compatibility.m
 for framework snippets. The bundled instructions above remain usable when this
 skill is copied into another project's skill directory.
 
+### Historical FinWork captures
+
+Start ACP with the capture database's directory and its matching evaluation manifest.
+
+```sh
+agent-context-probe start --data-dir /path/to/capture --session-manifest /path/to/manifest.json
+```
+
+```json
+{
+  "runs": [{
+    "requestSessions": {
+      "wire-call-1": {"sessionId": "root"},
+      "wire-call-2": {"sessionId": "child", "parentSessionId": "root"}
+    }
+  }]
+}
+```
+
+Each key is the model call's wire `X-Request-Id`. ACP's stored `requestId`
+identifies the capture, and FinWork's `X-Turn-Id` can span multiple agents.
+ACP reads the file at startup and applies it when building session views.
+
+- A recognized identity header wins. Otherwise look up `X-Request-Id`
+  in the manifest, then fall back to `request:<requestId>` on a miss.
+- Across a session's requests in capture-time order, the first captured parent
+  wins. Only if all requests lack a parent does ACP use the manifest parent for
+  the selected session ID. Missing parents leave children at the top level.
+  ACP discards cyclic parent links.
+- Each run needs a `requestSessions` object with nonblank request keys and
+  `sessionId` values. Across all runs, assigning one request to different
+  sessions or one session to different nonempty parents fails startup.
+  Repeated consistent mappings are accepted. `parentSessionId` is optional.
+
 ## API queries
 
 Use the same proxy origin, without `/v1`, for management routes:
@@ -102,7 +148,11 @@ Use the same proxy origin, without `/v1`, for management routes:
 
 `model` and `header` are case-insensitive substring filters; `header` searches
 stored header names/values, not a `name=value` expression. `since` must be RFC3339
-with an explicit timezone. Lists paginate; session grouping precedes pagination.
+with an explicit timezone. Start at `page=1` and keep filters and `limit` fixed.
+For `/api/sessions`, `total` counts roots after grouping (default limit 25).
+For `/api/requests`, it counts matching calls (default limit 10). Increment
+`page` until `page * limit >= total` or the page is empty. An exact
+`?session=ID` lookup returns the whole matching subtree and ignores pagination.
 Filters restrict source requests, so a filtered tree can omit parents or steps.
 Inspect a suspected incomplete tree again with those filters removed.
 
