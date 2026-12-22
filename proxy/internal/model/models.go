@@ -41,6 +41,19 @@ type RequestLog struct {
 	Response      *ResponseLog        `json:"response,omitempty"`
 }
 
+// RequestIndexEntry identifies a stored request without its payload. The sizes
+// change when a response is recorded, which makes them usable for detecting
+// changes.
+type RequestIndexEntry struct {
+	RequestID string
+	Timestamp string
+	Endpoint  string
+	Headers   map[string][]string
+	BodyBytes int64
+	// ResponseBytes is -1 until a response has been stored.
+	ResponseBytes int64
+}
+
 type ResponseLog struct {
 	StatusCode      int                 `json:"statusCode"`
 	Headers         map[string][]string `json:"headers"`

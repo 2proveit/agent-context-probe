@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- OpenAI and Anthropic response blocks are runtime JSON. */
 
-import { Fragment, useState } from "react";
+import { Fragment, memo, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Bot,
@@ -42,9 +42,13 @@ interface SessionViewProps {
   listError?: string;
   detailError?: string;
   onSelectSession: (sessionId: string) => void;
+  onPrefetchSession?: (sessionId: string) => void;
   onLoadMore?: () => void;
   onOpenRequest: (request: RequestRecord) => void;
 }
+
+// Long enough to ignore items the pointer merely passes over.
+const PREFETCH_HOVER_MS = 60;
 
 interface TimelineToolCall {
   id?: string;
@@ -929,16 +933,30 @@ function SessionListItem({
   session,
   selected,
   onSelect,
+  onPrefetch,
 }: {
   session: SessionSummary;
   selected: boolean;
   onSelect: () => void;
+  onPrefetch?: () => void;
 }) {
   const style = statusStyle(session.status);
+  const hoverTimer = useRef<number>();
+  const cancelPrefetch = () => window.clearTimeout(hoverTimer.current);
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
   return (
     <button
       type="button"
-      onClick={onSelect}
+      onClick={() => {
+        cancelPrefetch();
+        onSelect();
+      }}
+      onMouseEnter={() => {
+        if (!onPrefetch || selected) return;
+        cancelPrefetch();
+        hoverTimer.current = window.setTimeout(onPrefetch, PREFETCH_HOVER_MS);
+      }}
+      onMouseLeave={cancelPrefetch}
       data-session-id={session.sessionId}
       className={`w-full border-b border-gray-200 px-4 py-4 text-left transition ${
         selected
@@ -1312,7 +1330,7 @@ function ToolTimelineItem({
   );
 }
 
-function SessionTimeline({
+const SessionTimeline = memo(function SessionTimeline({
   detail,
   onOpenRequest,
   child = false,
@@ -2010,7 +2028,7 @@ function SessionTimeline({
       </div>
     </section>
   );
-}
+});
 
 export default function SessionView({
   sessions,
@@ -2022,6 +2040,7 @@ export default function SessionView({
   listError,
   detailError,
   onSelectSession,
+  onPrefetchSession,
   onLoadMore,
   onOpenRequest,
 }: SessionViewProps) {
@@ -2058,6 +2077,7 @@ export default function SessionView({
                   session={session}
                   selected={selectedSessionId === session.sessionId}
                   onSelect={() => onSelectSession(session.sessionId)}
+                  onPrefetch={() => onPrefetchSession?.(session.sessionId)}
                 />
               ))
             ) : (
@@ -2089,7 +2109,11 @@ export default function SessionView({
               <Loader2 className="mr-2 h-5 w-5 animate-spin" /> Loading session…
             </div>
           ) : detail ? (
-            <div className="flex max-h-[720px] flex-col lg:h-full lg:max-h-none">
+            <div
+              // Remount per session so scroll and expansion state reset.
+              key={detail.summary.sessionId}
+              className="flex max-h-[720px] flex-col lg:h-full lg:max-h-none"
+            >
               <header className="shrink-0 border-b border-gray-200 bg-white px-6 py-5">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
                   <div className="min-w-0">
