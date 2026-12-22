@@ -16,4 +16,6 @@ type StorageService interface {
 	GetRequestByShortID(shortID string) (*model.RequestLog, string, error)
 	GetConfig() *config.StorageConfig
 	GetAllRequests(modelFilter, headerFilter, sinceFilter string) ([]*model.RequestLog, error)
+	GetRequestIndex(modelFilter, headerFilter, sinceFilter string) ([]model.RequestIndexEntry, error)
+	GetRequestsByIDs(ids []string) ([]*model.RequestLog, error)
 }

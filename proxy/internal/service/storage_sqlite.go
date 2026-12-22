@@ -640,17 +640,101 @@ func (s *sqliteStorageService) GetConfig() *config.StorageConfig {
 	return s.config
 }
 
+const requestColumns = `id, timestamp, method, endpoint, headers, body, model, user_agent, content_type, prompt_grade, response, original_model, routed_model`
+
+// requestIDBatchSize stays well below SQLite's bound-parameter limit.
+const requestIDBatchSize = 500
+
+// GetAllRequests loads every matching request with its payload, newest first.
+// Prefer GetRequestIndex with GetRequestsByIDs, which avoid reading captures
+// that are not needed.
 func (s *sqliteStorageService) GetAllRequests(modelFilter, headerFilter, sinceFilter string) ([]*model.RequestLog, error) {
-	query := `
-		SELECT id, timestamp, method, endpoint, headers, body, model, user_agent, content_type, prompt_grade, response, original_model, routed_model
-		FROM requests
-	`
+	where, args := requestFilterClause(modelFilter, headerFilter, sinceFilter)
+	stored, err := s.queryRequests("SELECT "+requestColumns+" FROM requests"+where+" ORDER BY timestamp DESC", args...)
+	if err != nil {
+		return nil, err
+	}
+	requests := make([]*model.RequestLog, 0, len(stored))
+	for _, request := range stored {
+		var body interface{}
+		if json.Unmarshal(request.Body.(json.RawMessage), &body) != nil {
+			continue
+		}
+		request.Body = body
+		requests = append(requests, request)
+	}
+	return requests, nil
+}
+
+// GetRequestIndex describes matching requests, newest first, without reading
+// their payloads. ID, timestamp, endpoint, and headers precede the body in each row, and
+// octet_length is answered from the row header, so SQLite never has to visit
+// the (much larger) body and response content.
+func (s *sqliteStorageService) GetRequestIndex(modelFilter, headerFilter, sinceFilter string) ([]model.RequestIndexEntry, error) {
+	where, args := requestFilterClause(modelFilter, headerFilter, sinceFilter)
+	rows, err := s.db.Query("SELECT id, timestamp, endpoint, headers, octet_length(body), COALESCE(octet_length(response), -1) FROM requests"+where+" ORDER BY timestamp DESC", args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query request index: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []model.RequestIndexEntry
+	for rows.Next() {
+		var entry model.RequestIndexEntry
+		var headersJSON string
+		if err := rows.Scan(&entry.RequestID, &entry.Timestamp, &entry.Endpoint, &headersJSON, &entry.BodyBytes, &entry.ResponseBytes); err != nil {
+			continue
+		}
+		if err := json.Unmarshal([]byte(headersJSON), &entry.Headers); err != nil {
+			continue
+		}
+		entry.Headers = capture.Headers(entry.Headers)
+		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read request index: %w", err)
+	}
+	return entries, nil
+}
+
+// GetRequestsByIDs loads full requests, leaving each Body as an undecoded
+// json.RawMessage so callers can avoid decoding history repeated across a
+// session. Order is unspecified and unknown IDs are ignored.
+func (s *sqliteStorageService) GetRequestsByIDs(ids []string) ([]*model.RequestLog, error) {
+	var requests []*model.RequestLog
+	for start := 0; start < len(ids); start += requestIDBatchSize {
+		end := start + requestIDBatchSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		batch := ids[start:end]
+		args := make([]interface{}, len(batch))
+		for i, id := range batch {
+			args[i] = id
+		}
+		placeholders := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		loaded, err := s.queryRequests("SELECT "+requestColumns+" FROM requests WHERE id IN ("+placeholders+")", args...)
+		if err != nil {
+			return nil, err
+		}
+		requests = append(requests, loaded...)
+	}
+	return requests, nil
+}
+
+func requestFilterClause(modelFilter, headerFilter, sinceFilter string) (string, []interface{}) {
 	args := []interface{}{}
 	conditions := []string{}
 
 	if modelFilter != "" && modelFilter != "all" {
 		modelPattern := "%" + escapeLike(strings.ToLower(modelFilter)) + "%"
-		conditions = append(conditions, `(LOWER(model) LIKE ? ESCAPE '\' OR LOWER(original_model) LIKE ? ESCAPE '\' OR LOWER(routed_model) LIKE ? ESCAPE '\')`)
+		// One subquery per column lets SQLite answer from each column's index. The
+		// columns are stored after the body, so reading them from the table would
+		// walk every captured payload.
+		conditions = append(conditions, `rowid IN (
+			SELECT rowid FROM requests WHERE LOWER(model) LIKE ? ESCAPE '\'
+			UNION SELECT rowid FROM requests WHERE LOWER(original_model) LIKE ? ESCAPE '\'
+			UNION SELECT rowid FROM requests WHERE LOWER(routed_model) LIKE ? ESCAPE '\')`)
 		args = append(args, modelPattern, modelPattern, modelPattern)
 	}
 
@@ -664,12 +748,13 @@ func (s *sqliteStorageService) GetAllRequests(modelFilter, headerFilter, sinceFi
 		args = append(args, sinceFilter)
 	}
 
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
+	if len(conditions) == 0 {
+		return "", args
 	}
+	return " WHERE " + strings.Join(conditions, " AND "), args
+}
 
-	query += " ORDER BY timestamp DESC"
-
+func (s *sqliteStorageService) queryRequests(query string, args ...interface{}) ([]*model.RequestLog, error) {
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query requests: %w", err)
@@ -709,12 +794,7 @@ func (s *sqliteStorageService) GetAllRequests(modelFilter, headerFilter, sinceFi
 		}
 		req.Headers = capture.Headers(req.Headers)
 
-		var body interface{}
-		if err := json.Unmarshal([]byte(bodyJSON), &body); err != nil {
-			// Error unmarshaling body
-			continue
-		}
-		req.Body = body
+		req.Body = json.RawMessage(bodyJSON)
 
 		if promptGradeJSON.Valid {
 			var grade model.PromptGrade

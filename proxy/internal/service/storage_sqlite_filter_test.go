@@ -100,6 +100,19 @@ func TestGetAllRequestsAppliesFilters(t *testing.T) {
 					t.Fatalf("result %d ID = %q, want %q", index, results[index].RequestID, expectedID)
 				}
 			}
+
+			entries, err := storage.GetRequestIndex(test.modelFilter, test.headerFilter, test.sinceFilter)
+			if err != nil {
+				t.Fatalf("get request index: %v", err)
+			}
+			if len(entries) != len(test.expectedIDs) {
+				t.Fatalf("got %d index entries, want %d", len(entries), len(test.expectedIDs))
+			}
+			for index, expectedID := range test.expectedIDs {
+				if entries[index].RequestID != expectedID {
+					t.Fatalf("index entry %d ID = %q, want %q", index, entries[index].RequestID, expectedID)
+				}
+			}
 		})
 	}
 }

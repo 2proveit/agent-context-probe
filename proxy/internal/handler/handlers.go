@@ -50,6 +50,8 @@ type Handler struct {
 	anthropicProvider modelsForwarder
 	logger            *log.Logger
 	options           Options
+	summaryCache      sessionSummaryCache
+	capturedParents   capturedParentCache
 }
 
 func New(
@@ -498,42 +500,52 @@ func (h *Handler) GetRequests(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Apply filters at storage level before pagination.
-	allRequests, err := h.storageService.GetAllRequests(modelFilter, headerFilter, sinceFilter)
+	// Filter and paginate on the index so only the visible page is loaded.
+	entries, err := h.storageService.GetRequestIndex(modelFilter, headerFilter, sinceFilter)
 	if err != nil {
 		log.Printf("Error getting requests: %v", err)
 		http.Error(w, "Failed to get requests", http.StatusInternalServerError)
 		return
 	}
-
-	// Convert pointers to values for consistency
-	requests := make([]model.RequestLog, len(allRequests))
-	for i, req := range allRequests {
-		if req != nil {
-			requests[i] = *req
-			h.enrichOpenAIRequestForDisplay(&requests[i])
-		}
-	}
-
-	// Calculate total before pagination
-	total := len(requests)
-
-	// Apply pagination
+	total := len(entries)
 	start := (page - 1) * limit
 	end := start + limit
-	if start >= len(requests) {
-		requests = []model.RequestLog{}
-	} else {
-		if end > len(requests) {
-			end = len(requests)
+	if start > total {
+		start = total
+	}
+	if end > total {
+		end = total
+	}
+	ids := make([]string, 0, end-start)
+	for _, entry := range entries[start:end] {
+		ids = append(ids, entry.RequestID)
+	}
+	loaded, deltas, err := h.loadRequests(ids)
+	if err != nil {
+		log.Printf("Error getting requests: %v", err)
+		http.Error(w, "Failed to get requests", http.StatusInternalServerError)
+		return
+	}
+	if r.URL.Query().Get("history") != "delta" {
+		deltas = nil
+	}
+	byID := make(map[string]model.RequestLog, len(loaded))
+	for _, request := range loaded {
+		byID[request.RequestID] = request
+	}
+	requests := make([]sessionRequest, 0, len(ids))
+	for _, id := range ids {
+		if log, ok := byID[id]; ok {
+			request := sessionRequest{RequestLog: log}
+			request.applyDelta(deltas)
+			requests = append(requests, request)
 		}
-		requests = requests[start:end]
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(struct {
-		Requests []model.RequestLog `json:"requests"`
-		Total    int                `json:"total"`
+		Requests []sessionRequest `json:"requests"`
+		Total    int              `json:"total"`
 	}{
 		Requests: requests,
 		Total:    total,
@@ -575,6 +587,9 @@ func (h *Handler) DeleteRequests(w http.ResponseWriter, r *http.Request) {
 		writeErrorResponse(w, "Error clearing request history", http.StatusInternalServerError)
 		return
 	}
+
+	h.summaryCache.clear()
+	h.capturedParents.clear()
 
 	response := map[string]interface{}{
 		"message": "Request history cleared",

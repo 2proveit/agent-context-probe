@@ -37,7 +37,7 @@ type sessionSummary struct {
 
 type sessionDetail struct {
 	Summary     sessionSummary        `json:"summary"`
-	Requests    []model.RequestLog    `json:"requests"`
+	Requests    []sessionRequest      `json:"requests"`
 	ToolWindows []toolExecutionWindow `json:"toolWindows,omitempty"`
 	Children    []*sessionDetail      `json:"children,omitempty"`
 }
@@ -80,6 +80,9 @@ const (
 // GetSessions returns session summaries, or one full session tree when the
 // session query parameter is present. Grouping is performed before pagination
 // so a long session is never split across request pages.
+//
+// With history=delta, a session tree omits request body content that repeats an
+// earlier request of the same session and describes it in bodyBase instead.
 func (h *Handler) GetSessions(w http.ResponseWriter, r *http.Request) {
 	modelFilter := strings.TrimSpace(r.URL.Query().Get("model"))
 	if modelFilter == "" {
@@ -94,30 +97,27 @@ func (h *Handler) GetSessions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	allRequests, err := h.storageService.GetAllRequests(modelFilter, headerFilter, sinceFilter)
+	index, err := h.loadSessionIndex(modelFilter, headerFilter, sinceFilter)
 	if err != nil {
 		http.Error(w, "Failed to get sessions", http.StatusInternalServerError)
 		return
 	}
 
-	requests := make([]model.RequestLog, 0, len(allRequests))
-	for _, request := range allRequests {
-		if request == nil {
-			continue
-		}
-		copy := *request
-		h.enrichOpenAIRequestForDisplay(&copy)
-		requests = append(requests, copy)
-	}
-
-	roots, groups := buildSessionGroups(h.options.SessionManifest, requests)
 	if requestedID := strings.TrimSpace(r.URL.Query().Get("session")); requestedID != "" {
+		groups, deltas, err := h.loadSessionGroups(index, requestedID)
+		if err != nil {
+			http.Error(w, "Failed to get sessions", http.StatusInternalServerError)
+			return
+		}
 		group := groups[requestedID]
 		if group == nil {
 			http.Error(w, "Session not found", http.StatusNotFound)
 			return
 		}
 		detail := buildSessionDetail(group, groups)
+		if r.URL.Query().Get("history") == "delta" {
+			applyBodyDeltas(detail, deltas)
+		}
 		writeJSONResponse(w, map[string]interface{}{"session": detail})
 		return
 	}
@@ -130,11 +130,12 @@ func (h *Handler) GetSessions(w http.ResponseWriter, r *http.Request) {
 	if limit <= 0 {
 		limit = 25
 	}
+	roots := index.roots()
 	total := len(roots)
 	start := (page - 1) * limit
 	end := start + limit
 	if start >= total {
-		roots = []*sessionSummary{}
+		roots = nil
 	} else {
 		if end > total {
 			end = total
@@ -142,33 +143,53 @@ func (h *Handler) GetSessions(w http.ResponseWriter, r *http.Request) {
 		roots = roots[start:end]
 	}
 
+	summaries, err := h.sessionSummaries(index, roots)
+	if err != nil {
+		http.Error(w, "Failed to get sessions", http.StatusInternalServerError)
+		return
+	}
 	writeJSONResponse(w, map[string]interface{}{
-		"sessions": roots,
+		"sessions": summaries,
 		"total":    total,
 	})
 }
 
-func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) ([]*sessionSummary, map[string]*sessionGroup) {
+// resolveSessionID returns the session a request belongs to; a request without
+// any known identity forms its own session.
+func resolveSessionID(manifest *SessionManifest, request model.RequestLog) string {
+	// Codex agents share Session-Id but have distinct Thread-Id values. Use
+	// the thread as this API's per-agent session identity to avoid merging
+	// parent and child requests (including when affinity is shared).
+	sessionID := requestSessionID(request)
+	if sessionID == "" && manifest != nil {
+		sessionID = manifest.sessionByRequest[firstHeader(request.Headers, "X-Request-Id")]
+	}
+	if sessionID == "" {
+		sessionID = "request:" + request.RequestID
+	}
+	return sessionID
+}
+
+func requestPrecedes(left, right model.RequestLog) bool {
+	comparison := compareTimestamps(left.Timestamp, right.Timestamp)
+	if comparison == 0 {
+		return left.RequestID < right.RequestID
+	}
+	return comparison < 0
+}
+
+// assignSessions sorts requests chronologically and groups them by session,
+// recording each session's parent as captured (parent cycles included). It
+// reads nothing from bodies except the captured parent, so sessionIndex can use
+// it without loading payloads.
+func assignSessions(manifest *SessionManifest, requests []model.RequestLog) map[string]*sessionGroup {
 	sort.SliceStable(requests, func(i, j int) bool {
-		comparison := compareTimestamps(requests[i].Timestamp, requests[j].Timestamp)
-		if comparison == 0 {
-			return requests[i].RequestID < requests[j].RequestID
-		}
-		return comparison < 0
+		return requestPrecedes(requests[i], requests[j])
 	})
 
 	groups := make(map[string]*sessionGroup)
 	for _, request := range requests {
-		// Codex agents share Session-Id but have distinct Thread-Id values. Use
-		// the thread as this API's per-agent session identity to avoid merging
-		// parent and child requests (including when affinity is shared).
-		sessionID := requestSessionID(request)
-		if sessionID == "" && manifest != nil {
-			sessionID = manifest.sessionByRequest[firstHeader(request.Headers, "X-Request-Id")]
-		}
-		if sessionID == "" {
-			sessionID = "request:" + request.RequestID
-		}
+		sessionID := resolveSessionID(manifest, request)
 		group := groups[sessionID]
 		if group == nil {
 			purpose := firstHeader(request.Headers, "X-Lumi-Session-Purpose")
@@ -188,23 +209,8 @@ func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) 
 		}
 
 		group.requests = append(group.requests, request)
-		observeRequestWindow(group, request)
 		group.summary.RequestCount++
 		group.summary.LastTimestamp = request.Timestamp
-		if group.summary.Model == "" {
-			group.summary.Model = requestModel(request)
-		}
-		if group.firstUserPrompt == "" {
-			group.firstUserPrompt = firstUserPrompt(request.Body)
-		}
-		toolCalls, inputTokens, outputTokens, responseTime, status := requestMetrics(request)
-		group.summary.ToolCallCount += toolCalls
-		group.summary.InputTokens += inputTokens
-		group.summary.OutputTokens += outputTokens
-		group.summary.ResponseTimeMs += responseTime
-		if status != "" {
-			group.summary.Status = status
-		}
 	}
 	for _, group := range groups {
 		// A captured parent can arrive on a later request and takes precedence.
@@ -212,7 +218,14 @@ func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) 
 			group.summary.ParentSessionID = manifest.parentBySession[group.summary.SessionID]
 		}
 		group.summary.Kind = sessionKind(group.summary.ParentSessionID)
-		group.summary.ToolCallCount += len(preCapturedToolCalls(group.requests))
+	}
+	return groups
+}
+
+func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) ([]*sessionSummary, map[string]*sessionGroup) {
+	groups := assignSessions(manifest, requests)
+	for _, group := range groups {
+		summarizeRequests(group)
 	}
 
 	discardSessionParentCycles(groups)
@@ -243,6 +256,27 @@ func buildSessionGroups(manifest *SessionManifest, requests []model.RequestLog) 
 		return compareTimestamps(roots[i].LastTimestamp, roots[j].LastTimestamp) > 0
 	})
 	return roots, groups
+}
+
+func summarizeRequests(group *sessionGroup) {
+	for _, request := range group.requests {
+		observeRequestWindow(group, request)
+		if group.summary.Model == "" {
+			group.summary.Model = requestModel(request)
+		}
+		if group.firstUserPrompt == "" {
+			group.firstUserPrompt = firstUserPrompt(request.Body)
+		}
+		toolCalls, inputTokens, outputTokens, responseTime, status := requestMetrics(request)
+		group.summary.ToolCallCount += toolCalls
+		group.summary.InputTokens += inputTokens
+		group.summary.OutputTokens += outputTokens
+		group.summary.ResponseTimeMs += responseTime
+		if status != "" {
+			group.summary.Status = status
+		}
+	}
+	group.summary.ToolCallCount += len(preCapturedToolCalls(group.requests))
 }
 
 func discardSessionParentCycles(groups map[string]*sessionGroup) {
@@ -337,9 +371,13 @@ func buildSessionDetail(group *sessionGroup, groups map[string]*sessionGroup) *s
 	summary := *group.summary
 	children := summary.Children
 	summary.Children = nil
+	requests := make([]sessionRequest, len(group.requests))
+	for i, request := range group.requests {
+		requests[i].RequestLog = request
+	}
 	detail := &sessionDetail{
 		Summary:     summary,
-		Requests:    group.requests,
+		Requests:    requests,
 		ToolWindows: buildToolExecutionWindows(group.requests),
 	}
 	for _, child := range children {

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useTransition } from "react";
+import { useState, useCallback, useEffect, useRef, useTransition } from "react";
 import { 
   RefreshCw, 
   List,
@@ -15,6 +15,12 @@ import ClearCapturesMenu from "../components/ClearCapturesMenu";
 import ErrorNotice from "../components/ErrorNotice";
 import RequestDetailContent from "../components/RequestDetailContent";
 import SessionView from "../components/SessionView";
+import {
+  createSessionDetailStore,
+  expandRequestBodies,
+  fetchSessionDetailText,
+  type WireRequest,
+} from "../utils/sessionDetails";
 import type { RequestRecord, SessionDetail, SessionSummary } from "../types";
 import {
   getAPIProtocol,
@@ -88,41 +94,45 @@ export default function Index() {
   // Filters behind the data each view currently shows; a mismatch means it is stale.
   const loadedSessionFilters = useRef<RequestFilters | null>(null);
   const loadedRequestFilters = useRef<RequestFilters | null>(null);
-  const sessionDetailRequest = useRef<AbortController | null>(null);
   const requestListRequest = useRef<AbortController | null>(null);
   const itemsPerPage = 50;
+  const [sessionDetails] = useState(() => createSessionDetailStore(fetchSessionDetailText));
+  // Mirrors selectedSessionId so async loads can tell whether they are stale.
+  const selectedSessionRef = useRef<string | null>(null);
+
+  const selectSession = (sessionId: string | null) => {
+    selectedSessionRef.current = sessionId;
+    setSelectedSessionId(sessionId);
+    setSessionDetailError("");
+    if (!sessionId) {
+      setIsFetchingSessionDetail(false);
+      setSessionDetail(null);
+    }
+  };
 
   const loadSessionDetail = async (sessionId: string) => {
-    sessionDetailRequest.current?.abort();
-    const controller = new AbortController();
-    sessionDetailRequest.current = controller;
-    setSelectedSessionId(sessionId);
-    setIsFetchingSessionDetail(true);
-    setSessionDetailError("");
+    selectSession(sessionId);
+    const cached = sessionDetails.peek(sessionId);
+    if (cached) setSessionDetail(cached);
+    setIsFetchingSessionDetail(!cached);
     try {
-      const url = new URL('/api/sessions', window.location.origin);
-      url.searchParams.set('session', sessionId);
-      const response = await fetch(url.toString(), { signal: controller.signal });
-      if (!response.ok) throw new Error(`The proxy returned HTTP ${response.status}.`);
-      const data = await response.json();
-      const normalize = (detail: SessionDetail): SessionDetail => ({
-        ...detail,
-        requests: (detail.requests ?? []).map(request => ({
-          ...request,
-          id: request.id || request.requestId,
-        })),
-        children: detail.children?.map(normalize),
-      });
-      setSessionDetail(data.session ? normalize(data.session) : null);
+      const detail = await sessionDetails.load(sessionId);
+      if (selectedSessionRef.current === sessionId) setSessionDetail(detail);
     } catch (error) {
-      if (controller.signal.aborted) return;
+      if (selectedSessionRef.current !== sessionId) return;
       console.error('Failed to load session details:', error);
       setSessionDetailError(describeError(error));
       // Keep the timeline only if it belongs to the session being refreshed.
       setSessionDetail(current => current?.summary.sessionId === sessionId ? current : null);
     } finally {
-      if (!controller.signal.aborted) setIsFetchingSessionDetail(false);
+      if (selectedSessionRef.current === sessionId) setIsFetchingSessionDetail(false);
     }
+  };
+
+  const prefetchSessionDetail = (sessionId: string) => {
+    if (sessionDetails.peek(sessionId)) return;
+    // Selecting the session retries and reports any failure.
+    sessionDetails.load(sessionId).catch(() => undefined);
   };
 
   const loadSessions = async (filters = appliedFilters, loadMore = false) => {
@@ -156,18 +166,12 @@ export default function Index() {
         ]).filter((model): model is string => Boolean(model)),
       ])).sort((left, right) => left.localeCompare(right)));
 
-      const nextSelected = nextSessions.some(session => session.sessionId === selectedSessionId)
-        ? selectedSessionId
+      const nextSelected = nextSessions.some(session => session.sessionId === selectedSessionRef.current)
+        ? selectedSessionRef.current
         : nextSessions[0]?.sessionId ?? null;
-      if (loadMore && nextSelected === selectedSessionId) return;
-      setSelectedSessionId(nextSelected);
+      if (loadMore && nextSelected === selectedSessionRef.current) return;
       if (nextSelected) await loadSessionDetail(nextSelected);
-      else {
-        sessionDetailRequest.current?.abort();
-        setIsFetchingSessionDetail(false);
-        setSessionDetailError("");
-        setSessionDetail(null);
-      }
+      else selectSession(null);
     } catch (error) {
       if (controller.signal.aborted) return;
       console.error('Failed to load sessions:', error);
@@ -192,6 +196,7 @@ export default function Index() {
       const url = new URL('/api/requests', window.location.origin);
       url.searchParams.append("page", pageToFetch.toString());
       url.searchParams.append("limit", itemsPerPage.toString());
+      url.searchParams.append("history", "delta");
       if (filters.model.trim()) {
         url.searchParams.append("model", filters.model.trim());
       }
@@ -208,7 +213,7 @@ export default function Index() {
       }
       
       const data = await response.json();
-      const rawRequests: Array<Omit<RequestRecord, 'id'>> = data.requests || [];
+      const rawRequests = expandRequestBodies((data.requests || []) as WireRequest[]);
       const mappedRequests = rawRequests.map((req, index: number) => ({
         ...req,
         id: req.requestId ? `${req.requestId}_${index}` : `request_${index}` 
@@ -256,20 +261,17 @@ export default function Index() {
 
     // Responses already in flight would bring deleted captures back.
     sessionListRequest.current?.abort();
-    sessionDetailRequest.current?.abort();
     requestListRequest.current?.abort();
+    sessionDetails.clear();
+    selectSession(null);
     setIsFetchingSessions(false);
-    setIsFetchingSessionDetail(false);
     setIsFetching(false);
     setSessionsError("");
-    setSessionDetailError("");
     setRequestsError("");
     setRequests([]);
     setTotalRequests(0);
     setSessions([]);
     setTotalSessions(0);
-    setSelectedSessionId(null);
-    setSessionDetail(null);
     setRequestsCurrentPage(1);
     setHasMoreRequests(false);
   };
@@ -305,10 +307,11 @@ export default function Index() {
     }
   };
 
-  const showSessionRequestDetails = (request: RequestRecord) => {
+  // Stable so refreshes do not re-render an unchanged session timeline.
+  const showSessionRequestDetails = useCallback((request: RequestRecord) => {
     setSelectedRequest({ ...request, id: request.id || request.requestId });
     setIsModalOpen(true);
-  };
+  }, []);
 
   const copyRequestId = async (requestId: string) => {
     try {
@@ -526,6 +529,7 @@ export default function Index() {
             listError={sessionsError}
             detailError={sessionDetailError}
             onSelectSession={loadSessionDetail}
+            onPrefetchSession={prefetchSessionDetail}
             onLoadMore={() => loadSessions(appliedFilters, true)}
             onOpenRequest={showSessionRequestDetails}
           />

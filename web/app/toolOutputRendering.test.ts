@@ -11,3 +11,4 @@ import "./components/ToolCard.test";
 import "./components/SystemInstructions.test";
 import "./components/MessageContent.test";
 import "./components/loadErrors.test";
+import "./utils/sessionDetails.test";
