@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef, useTransition } from "react";
 import { 
   RefreshCw, 
-  Trash2, 
   List,
   MessagesSquare,
   FileText,
@@ -12,6 +11,8 @@ import {
   ArrowLeftRight
 } from "lucide-react";
 
+import ClearCapturesMenu from "../components/ClearCapturesMenu";
+import ErrorNotice from "../components/ErrorNotice";
 import RequestDetailContent from "../components/RequestDetailContent";
 import SessionView from "../components/SessionView";
 import type { RequestRecord, SessionDetail, SessionSummary } from "../types";
@@ -51,6 +52,12 @@ const getSinceTimestamp = (timeRange: TimeRange) => {
   return duration ? new Date(Date.now() - duration).toISOString() : "";
 };
 
+const describeError = (error: unknown) => (
+  error instanceof TypeError
+    ? "The proxy could not be reached. Check that it is running."
+    : error instanceof Error ? error.message : "Unexpected error"
+);
+
 export default function Index() {
   const [viewMode, setViewMode] = useState<ViewMode>("sessions");
   const [requests, setRequests] = useState<RequestRecord[]>([]);
@@ -66,6 +73,7 @@ export default function Index() {
   const [selectedRequest, setSelectedRequest] = useState<RequestRecord | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isFetching, setIsFetching] = useState(false);
+  const [isLoadingMoreRequests, setIsLoadingMoreRequests] = useState(false);
   const [isPending, startTransition] = useTransition();
   const [requestsCurrentPage, setRequestsCurrentPage] = useState(1);
   const [hasMoreRequests, setHasMoreRequests] = useState(true);
@@ -74,16 +82,28 @@ export default function Index() {
   const [appliedSince, setAppliedSince] = useState("");
   const [modelOptions, setModelOptions] = useState<string[]>([]);
   const [copiedRequestId, setCopiedRequestId] = useState<string | null>(null);
+  const [sessionsError, setSessionsError] = useState("");
+  const [sessionDetailError, setSessionDetailError] = useState("");
+  const [requestsError, setRequestsError] = useState("");
+  // Filters behind the data each view currently shows; a mismatch means it is stale.
+  const loadedSessionFilters = useRef<RequestFilters | null>(null);
+  const loadedRequestFilters = useRef<RequestFilters | null>(null);
+  const sessionDetailRequest = useRef<AbortController | null>(null);
+  const requestListRequest = useRef<AbortController | null>(null);
   const itemsPerPage = 50;
 
   const loadSessionDetail = async (sessionId: string) => {
+    sessionDetailRequest.current?.abort();
+    const controller = new AbortController();
+    sessionDetailRequest.current = controller;
     setSelectedSessionId(sessionId);
     setIsFetchingSessionDetail(true);
+    setSessionDetailError("");
     try {
       const url = new URL('/api/sessions', window.location.origin);
       url.searchParams.set('session', sessionId);
-      const response = await fetch(url.toString());
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      const response = await fetch(url.toString(), { signal: controller.signal });
+      if (!response.ok) throw new Error(`The proxy returned HTTP ${response.status}.`);
       const data = await response.json();
       const normalize = (detail: SessionDetail): SessionDetail => ({
         ...detail,
@@ -95,10 +115,13 @@ export default function Index() {
       });
       setSessionDetail(data.session ? normalize(data.session) : null);
     } catch (error) {
+      if (controller.signal.aborted) return;
       console.error('Failed to load session details:', error);
-      setSessionDetail(null);
+      setSessionDetailError(describeError(error));
+      // Keep the timeline only if it belongs to the session being refreshed.
+      setSessionDetail(current => current?.summary.sessionId === sessionId ? current : null);
     } finally {
-      setIsFetchingSessionDetail(false);
+      if (!controller.signal.aborted) setIsFetchingSessionDetail(false);
     }
   };
 
@@ -107,6 +130,7 @@ export default function Index() {
     const controller = new AbortController();
     sessionListRequest.current = controller;
     setIsFetchingSessions(true);
+    setSessionsError("");
     if (!loadMore) sessionListSince.current = getSinceTimestamp(filters.timeRange);
     try {
       const url = new URL('/api/sessions', window.location.origin);
@@ -118,9 +142,10 @@ export default function Index() {
       if (filters.header.trim()) url.searchParams.set('header', filters.header.trim());
       if (sessionListSince.current) url.searchParams.set('since', sessionListSince.current);
       const response = await fetch(url.toString(), { signal: controller.signal });
-      if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+      if (!response.ok) throw new Error(`The proxy returned HTTP ${response.status}.`);
       const data = await response.json();
       const nextSessions: SessionSummary[] = data.sessions ?? [];
+      loadedSessionFilters.current = filters;
       setSessions(nextSessions);
       setTotalSessions(typeof data.total === 'number' ? data.total : nextSessions.length);
       setModelOptions(previous => Array.from(new Set([
@@ -137,26 +162,31 @@ export default function Index() {
       if (loadMore && nextSelected === selectedSessionId) return;
       setSelectedSessionId(nextSelected);
       if (nextSelected) await loadSessionDetail(nextSelected);
-      else setSessionDetail(null);
+      else {
+        sessionDetailRequest.current?.abort();
+        setIsFetchingSessionDetail(false);
+        setSessionDetailError("");
+        setSessionDetail(null);
+      }
     } catch (error) {
       if (controller.signal.aborted) return;
       console.error('Failed to load sessions:', error);
-      if (loadMore) return;
-      setSessions([]);
-      setTotalSessions(0);
-      setSessionDetail(null);
+      setSessionsError(describeError(error));
     } finally {
       if (!controller.signal.aborted) setIsFetchingSessions(false);
     }
   };
 
   const loadRequests = async (loadMore = false, filters = appliedFilters) => {
+    requestListRequest.current?.abort();
+    const controller = new AbortController();
+    requestListRequest.current = controller;
     setIsFetching(true);
+    setIsLoadingMoreRequests(loadMore);
+    setRequestsError("");
+    // Later pages must match the rows already shown, even if a newer filter failed to load.
+    if (loadMore) filters = loadedRequestFilters.current ?? filters;
     const since = loadMore ? appliedSince : getSinceTimestamp(filters.timeRange);
-    if (!loadMore) {
-      setRequestsCurrentPage(1);
-      setAppliedSince(since);
-    }
     const pageToFetch = loadMore ? requestsCurrentPage + 1 : 1;
     try {
       const url = new URL('/api/requests', window.location.origin);
@@ -172,9 +202,9 @@ export default function Index() {
         url.searchParams.append("since", since);
       }
 
-      const response = await fetch(url.toString());
+      const response = await fetch(url.toString(), { signal: controller.signal });
       if (!response.ok) {
-        throw new Error(`HTTP error! status: ${response.status}`);
+        throw new Error(`The proxy returned HTTP ${response.status}.`);
       }
       
       const data = await response.json();
@@ -188,6 +218,8 @@ export default function Index() {
         [request.routedModel, request.body?.model, request.originalModel]
       )).filter((model: string | undefined): model is string => Boolean(model));
       
+      loadedRequestFilters.current = filters;
+      setAppliedSince(since);
       startTransition(() => {
         if (loadMore) {
           setRequests(prev => [...prev, ...mappedRequests]);
@@ -202,36 +234,44 @@ export default function Index() {
         setHasMoreRequests(pageToFetch * itemsPerPage < total);
       });
     } catch (error) {
+      if (controller.signal.aborted) return;
       console.error('Failed to load requests:', error);
-      startTransition(() => {
-        setRequests([]);
-        setTotalRequests(0);
-      });
+      setRequestsError(describeError(error));
     } finally {
-      setIsFetching(false);
+      if (!controller.signal.aborted) setIsFetching(false);
     }
   };
 
+  const loadTotalCaptures = async () => {
+    const response = await fetch('/api/requests?page=1&limit=1');
+    if (!response.ok) throw new Error(`The proxy returned HTTP ${response.status}.`);
+    const data = await response.json();
+    if (typeof data.total !== 'number') throw new Error('The proxy did not return a total.');
+    return data.total as number;
+  };
+
   const clearRequests = async () => {
-    try {
-      const response = await fetch('/api/requests', {
-        method: 'DELETE'
-      });
-      
-      if (response.ok) {
-        setRequests([]);
-        setTotalRequests(0);
-        setSessions([]);
-        setTotalSessions(0);
-        setSelectedSessionId(null);
-        setSessionDetail(null);
-        setRequestsCurrentPage(1);
-        setHasMoreRequests(true);
-      }
-    } catch (error) {
-      console.error('Failed to clear requests:', error);
-      setRequests([]);
-    }
+    const response = await fetch('/api/requests', { method: 'DELETE' });
+    if (!response.ok) throw new Error(`The proxy returned HTTP ${response.status}.`);
+
+    // Responses already in flight would bring deleted captures back.
+    sessionListRequest.current?.abort();
+    sessionDetailRequest.current?.abort();
+    requestListRequest.current?.abort();
+    setIsFetchingSessions(false);
+    setIsFetchingSessionDetail(false);
+    setIsFetching(false);
+    setSessionsError("");
+    setSessionDetailError("");
+    setRequestsError("");
+    setRequests([]);
+    setTotalRequests(0);
+    setSessions([]);
+    setTotalSessions(0);
+    setSelectedSessionId(null);
+    setSessionDetail(null);
+    setRequestsCurrentPage(1);
+    setHasMoreRequests(false);
   };
 
   const applyFilters = () => {
@@ -308,6 +348,9 @@ export default function Index() {
     };
   }, [isModalOpen]);
 
+  const listError = viewMode === "sessions" ? sessionsError : requestsError;
+  const hasListData = viewMode === "sessions" ? sessions.length > 0 : requests.length > 0;
+
   return (
     <div className="min-h-screen bg-gray-50">
       {/* Header */}
@@ -326,7 +369,7 @@ export default function Index() {
                 aria-selected={viewMode === 'sessions'}
                 onClick={() => {
                   setViewMode('sessions');
-                  if (!sessions.length) loadSessions(appliedFilters);
+                  if (!sessions.length || loadedSessionFilters.current !== appliedFilters) loadSessions(appliedFilters);
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${viewMode === 'sessions' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}
               >
@@ -339,7 +382,7 @@ export default function Index() {
                 aria-selected={viewMode === 'requests'}
                 onClick={() => {
                   setViewMode('requests');
-                  if (!requests.length) loadRequests(false, appliedFilters);
+                  if (!requests.length || loadedRequestFilters.current !== appliedFilters) loadRequests(false, appliedFilters);
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${viewMode === 'requests' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-800'}`}
               >
@@ -355,13 +398,7 @@ export default function Index() {
             >
               <RefreshCw className="w-4 h-4" />
             </button>
-            <button
-              onClick={clearRequests}
-              className="p-1.5 text-red-600 hover:bg-red-50 rounded transition-colors"
-              title="Clear all model calls"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
+            <ClearCapturesMenu loadTotal={loadTotalCaptures} onClear={clearRequests} />
           </div>
         </div>
       </header>
@@ -380,7 +417,9 @@ export default function Index() {
                       : `Total ${viewMode === 'sessions' ? 'Sessions' : 'Model Calls'}`}
                   </p>
                   <p className="text-2xl font-semibold text-gray-900 mt-1">
-                    {viewMode === 'sessions' ? totalSessions : totalRequests}
+                    {listError && !hasListData
+                      ? "—"
+                      : viewMode === 'sessions' ? totalSessions : totalRequests}
                   </p>
                 </div>
                 {(viewMode === 'sessions' ? totalSessions > sessions.length : totalRequests > requests.length) && (
@@ -468,6 +507,14 @@ export default function Index() {
           </div>
         </div>
 
+        {listError ? (
+          <ErrorNotice
+            title={`Could not load ${viewMode === 'sessions' ? 'sessions' : 'model calls'}`}
+            message={hasListData ? `${listError} Showing the last loaded results.` : listError}
+            onRetry={() => viewMode === 'sessions' ? loadSessions(appliedFilters) : loadRequests()}
+          />
+        ) : null}
+
         {viewMode === 'sessions' ? (
           <SessionView
             sessions={sessions}
@@ -476,6 +523,8 @@ export default function Index() {
             detail={sessionDetail}
             isLoadingList={isFetchingSessions}
             isLoadingDetail={isFetchingSessionDetail}
+            listError={sessionsError}
+            detailError={sessionDetailError}
             onSelectSession={loadSessionDetail}
             onLoadMore={() => loadSessions(appliedFilters, true)}
             onOpenRequest={showSessionRequestDetails}
@@ -487,16 +536,22 @@ export default function Index() {
               <div className="mx-auto flex h-16 w-full max-w-4xl items-center px-4">
                 <div>
                   <h2 className="text-sm font-semibold uppercase tracking-wider text-gray-900">Model Calls</h2>
-                  <p className="mt-0.5 text-xs text-gray-400">{totalRequests} captured model {totalRequests === 1 ? 'call' : 'calls'}</p>
+                  <p className="mt-0.5 text-xs text-gray-400">
+                    {requestsError && !requests.length
+                      ? 'Unavailable'
+                      : `${totalRequests} captured model ${totalRequests === 1 ? 'call' : 'calls'}`}
+                  </p>
                 </div>
               </div>
             </div>
             <div className="py-2">
-              {(isFetching && requestsCurrentPage === 1) || isPending ? (
+              {(isFetching && !isLoadingMoreRequests) || isPending ? (
                 <div className="p-8 text-center">
                   <Loader2 className="w-6 h-6 mx-auto animate-spin text-gray-400" />
                   <p className="mt-2 text-xs text-gray-500">Loading model calls...</p>
                 </div>
+              ) : requests.length === 0 && requestsError ? (
+                <div className="p-8 text-center text-sm text-gray-500">Model calls could not be loaded</div>
               ) : requests.length === 0 ? (
                 <div className="p-8 text-center text-gray-500">
                   <h3 className="text-sm font-medium text-gray-600 mb-1">
